@@ -39,7 +39,7 @@ DISCLAIMER = "Conteúdo informativo. Não é recomendação de investimento."
 
 # ---------- utilidades ----------
 def env(nome, obrigatoria=True):
-    v = os.environ.get(nome)
+    v = (os.environ.get(nome) or "").strip()  # remove espaços/quebras de linha coladas sem querer
     if obrigatoria and not v:
         sys.exit(f"Variável de ambiente ausente: {nome}")
     return v
@@ -470,5 +470,4 @@ if __name__ == "__main__":
         main()
     except Exception as e:
         avisar(f"❌ Erro no agente de Instagram: {e}")
-        raise
         raise
