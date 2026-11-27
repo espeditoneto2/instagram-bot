@@ -78,23 +78,54 @@ def registrar(post_id, legenda):
 
 # ---------- dados ----------
 def brapi(simbolo):
-    r = requests.get(
+    dados = get_json(
         f"https://brapi.dev/api/quote/{simbolo}",
-        params={"token": env("BRAPI_TOKEN")},
-        timeout=20,
+        {"token": env("BRAPI_TOKEN")},
     )
-    r.raise_for_status()
-    return r.json()["results"][0]
+    return dados["results"][0]
+
+
+def get_json(url, params=None, tentativas=4):
+    """GET com novas tentativas: as APIs públicas às vezes falham de forma passageira."""
+    ultimo_erro = None
+    for i in range(tentativas):
+        try:
+            r = requests.get(
+                url,
+                params=params,
+                headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+                timeout=20,
+            )
+            r.raise_for_status()
+            return r.json()
+        except Exception as e:  # noqa: BLE001
+            ultimo_erro = e
+            time.sleep(3 * (i + 1))
+    raise RuntimeError(f"Falha ao consultar {url}: {ultimo_erro}")
 
 
 def bcb(serie):
-    r = requests.get(
+    dados = get_json(
         f"https://api.bcb.gov.br/dados/serie/bcdata.sgs.{serie}/dados/ultimos/1",
-        params={"formato": "json"},
-        timeout=20,
+        {"formato": "json"},
     )
-    r.raise_for_status()
-    return float(r.json()[0]["valor"])
+    return float(dados[0]["valor"])
+
+
+def dolar():
+    try:
+        return bcb(1)
+    except Exception:  # noqa: BLE001
+        # Plano B: AwesomeAPI (gratuita)
+        dados = get_json("https://economia.awesomeapi.com.br/last/USD-BRL")
+        return float(dados["USDBRL"]["bid"])
+
+
+def selic():
+    try:
+        return bcb(432)
+    except Exception:  # noqa: BLE001
+        return None  # não bloqueia o post: o campo some da imagem e da legenda
 
 
 def coletar_dados():
@@ -118,20 +149,19 @@ def coletar_dados():
             }
         )
 
-    cg = requests.get(
+    cg = get_json(
         "https://api.coingecko.com/api/v3/simple/price",
-        params={
+        {
             "ids": "bitcoin,ethereum",
             "vs_currencies": "brl",
             "include_24hr_change": "true",
         },
-        timeout=20,
-    ).json()
+    )
 
     return {
         "ibov": {"pontos": ibov["regularMarketPrice"], "var": ibov["regularMarketChangePercent"]},
-        "dolar": bcb(1),
-        "selic": bcb(432),
+        "dolar": dolar(),
+        "selic": selic(),
         "acoes": acoes,
         "btc": {"brl": cg["bitcoin"]["brl"], "var": cg["bitcoin"]["brl_24h_change"]},
         "eth": {"brl": cg["ethereum"]["brl"], "var": cg["ethereum"]["brl_24h_change"]},
@@ -189,7 +219,7 @@ def gerar_imagem(d, caminho="post.jpg"):
     dr.text((70, y), "Dólar", font=fonte(32), fill=(150, 160, 170))
     dr.text((70, y + 42), fmt_brl(d["dolar"]), font=fonte(46, True), fill=(255, 255, 255))
     dr.text((560, y), "Selic meta", font=fonte(32), fill=(150, 160, 170))
-    dr.text((560, y + 42), f"{d['selic']:.2f}%".replace(".", ",") + " a.a.", font=fonte(46, True), fill=(255, 255, 255))
+    dr.text((560, y + 42), (f"{d['selic']:.2f}%".replace(".", ",") + " a.a.") if d["selic"] is not None else "indisponível", font=fonte(46, True), fill=(255, 255, 255))
 
     # Ações
     y = 680
@@ -240,14 +270,14 @@ def gerar_legenda_template(d):
     pior = min(d["acoes"], key=lambda a: a["var"])
     pontos = f"{d['ibov']['pontos']:,.0f}".replace(",", ".")
     abertura = ABERTURAS[HOJE.toordinal() % len(ABERTURAS)]
-    selic = f"{d['selic']:.2f}%".replace(".", ",")
+    selic = f"{d['selic']:.2f}%".replace(".", ",") if d["selic"] is not None else None
 
     linhas = [
         f"{emoji} {abertura} ({HOJE.strftime('%d/%m')}):",
         f"O Ibovespa {movimento} aos {pontos} pontos ({fmt_pct(ibov)}).",
         f"Entre as blue chips, o destaque positivo foi {melhor['ticker']} ({fmt_pct(melhor['var'])}) "
         f"e o negativo foi {pior['ticker']} ({fmt_pct(pior['var'])}).",
-        f"Dólar: {fmt_brl(d['dolar'])} | Selic meta: {selic} a.a.",
+        f"Dólar: {fmt_brl(d['dolar'])}" + (f" | Selic meta: {selic} a.a." if selic else ""),
         f"Bitcoin: {fmt_brl(d['btc']['brl'])} ({fmt_pct(d['btc']['var'])} em 24h) | "
         f"Ether: {fmt_brl(d['eth']['brl'])} ({fmt_pct(d['eth']['var'])}).",
         "",
