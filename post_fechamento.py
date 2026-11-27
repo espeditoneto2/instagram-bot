@@ -370,6 +370,11 @@ def subir_imagem(caminho):
         aws_secret_access_key=env("R2_SECRET_KEY"),
         region_name="auto",
     )
+    # Diagnóstico seguro: mostra só o TAMANHO das chaves (o certo é 32 e 64).
+    print(
+        f"Tamanho R2_ACCESS_KEY: {len(env('R2_ACCESS_KEY'))} (esperado 32) | "
+        f"Tamanho R2_SECRET_KEY: {len(env('R2_SECRET_KEY'))} (esperado 64)"
+    )
     chave = f"fechamento/{HOJE.isoformat()}.jpg"
     s3.upload_file(caminho, env("R2_BUCKET"), chave, ExtraArgs={"ContentType": "image/jpeg"})
     return f"{env('R2_PUBLIC_BASE').rstrip('/')}/{chave}"
