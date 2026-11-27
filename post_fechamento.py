@@ -189,7 +189,7 @@ def gerar_imagem(d, caminho="post.jpg"):
     dr.text((70, y), "Dólar", font=fonte(32), fill=(150, 160, 170))
     dr.text((70, y + 42), fmt_brl(d["dolar"]), font=fonte(46, True), fill=(255, 255, 255))
     dr.text((560, y), "Selic meta", font=fonte(32), fill=(150, 160, 170))
-    dr.text((560, y + 42), f"{d['selic']:.2f}% a.a.".replace(".", ","), font=fonte(46, True), fill=(255, 255, 255))
+    dr.text((560, y + 42), f"{d['selic']:.2f}%".replace(".", ",") + " a.a.", font=fonte(46, True), fill=(255, 255, 255))
 
     # Ações
     y = 680
@@ -214,8 +214,58 @@ def gerar_imagem(d, caminho="post.jpg"):
     return caminho
 
 
-# ---------- legenda (Claude) ----------
+# ---------- legenda ----------
+HASHTAGS = "#bolsadevalores #ibovespa #investimentos #bitcoin #financaspessoais"
+
+ABERTURAS = [
+    "Fechamento do mercado de hoje",
+    "Como foi o dia na bolsa",
+    "Resumo do pregão",
+    "O que aconteceu hoje no mercado",
+    "Balanço do dia nos mercados",
+]
+
+
+def gerar_legenda_template(d):
+    """Legenda 100% gratuita, montada só com os números do dia (sem IA)."""
+    ibov = d["ibov"]["var"]
+    if abs(ibov) < 0.05:
+        movimento, emoji = "ficou praticamente estável", "➖"
+    elif ibov > 0:
+        movimento, emoji = "fechou em alta", "📈"
+    else:
+        movimento, emoji = "fechou em queda", "📉"
+
+    melhor = max(d["acoes"], key=lambda a: a["var"])
+    pior = min(d["acoes"], key=lambda a: a["var"])
+    pontos = f"{d['ibov']['pontos']:,.0f}".replace(",", ".")
+    abertura = ABERTURAS[HOJE.toordinal() % len(ABERTURAS)]
+    selic = f"{d['selic']:.2f}%".replace(".", ",")
+
+    linhas = [
+        f"{emoji} {abertura} ({HOJE.strftime('%d/%m')}):",
+        f"O Ibovespa {movimento} aos {pontos} pontos ({fmt_pct(ibov)}).",
+        f"Entre as blue chips, o destaque positivo foi {melhor['ticker']} ({fmt_pct(melhor['var'])}) "
+        f"e o negativo foi {pior['ticker']} ({fmt_pct(pior['var'])}).",
+        f"Dólar: {fmt_brl(d['dolar'])} | Selic meta: {selic} a.a.",
+        f"Bitcoin: {fmt_brl(d['btc']['brl'])} ({fmt_pct(d['btc']['var'])} em 24h) | "
+        f"Ether: {fmt_brl(d['eth']['brl'])} ({fmt_pct(d['eth']['var'])}).",
+        "",
+        DISCLAIMER,
+        "",
+        HASHTAGS,
+    ]
+    return "\n".join(linhas)
+
+
 def gerar_legenda(d):
+    # Padrão: gratuito. Para usar o Claude, defina USE_CLAUDE=1 (exige saldo na API).
+    if os.environ.get("USE_CLAUDE") == "1":
+        return gerar_legenda_claude(d)
+    return gerar_legenda_template(d)
+
+
+def gerar_legenda_claude(d):
     import anthropic
 
     client = anthropic.Anthropic()
@@ -306,7 +356,15 @@ def main():
         return avisar("⚠️ Dados fora do esperado, post NÃO publicado. Revisar manualmente.")
 
     legenda = gerar_legenda(dados)
-    url = subir_imagem(gerar_imagem(dados))
+    imagem = gerar_imagem(dados)
+
+    # Modo teste: gera imagem e legenda, mas NÃO sobe nem publica nada.
+    if os.environ.get("DRY_RUN") == "1":
+        print("=== MODO TESTE (nada foi publicado) ===")
+        print(legenda)
+        return
+
+    url = subir_imagem(imagem)
     post_id = publicar_instagram(url, legenda)
     registrar(post_id, legenda)
     avisar(f"✅ Post publicado ({HOJE.isoformat()}), id {post_id}")
