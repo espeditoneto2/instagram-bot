@@ -376,16 +376,45 @@ def subir_imagem(caminho):
 
 
 # ---------- Instagram Graph API ----------
-def publicar_instagram(url_imagem, legenda):
-    base = f"https://graph.facebook.com/v21.0/{env('IG_USER_ID')}"
-    token = env("IG_ACCESS_TOKEN")
+def checar_meta(r, etapa):
+    """Mostra a mensagem de erro da Meta (sem o token) em vez de só '400 Bad Request'."""
+    if r.ok:
+        return
+    try:
+        err = r.json().get("error", {})
+        detalhe = (
+            f"{err.get('message')} | type={err.get('type')} | code={err.get('code')} "
+            f"| subcode={err.get('error_subcode')} | {err.get('error_user_msg', '')}"
+        )
+    except Exception:  # noqa: BLE001
+        detalhe = r.text[:300]
+    raise RuntimeError(f"Meta recusou ({etapa}, HTTP {r.status_code}): {detalhe}")
 
+
+def publicar_instagram(url_imagem, legenda):
+    base = f"https://graph.facebook.com/v21.0/{env('IG_USER_ID').strip()}"
+    token = env("IG_ACCESS_TOKEN").strip()
+
+    # 1) A Meta precisa conseguir baixar a imagem por um link público.
+    print(f"Link da imagem: {url_imagem}")
+    try:
+        teste = requests.get(url_imagem, timeout=20)
+        print(f"Teste do link: HTTP {teste.status_code}, tipo {teste.headers.get('Content-Type')}")
+        if teste.status_code != 200:
+            raise RuntimeError(
+                f"A imagem não está pública (HTTP {teste.status_code}). "
+                "Confira o Secret R2_PUBLIC_BASE e se o 'Public Development URL' do bucket está ativado."
+            )
+    except requests.RequestException as e:
+        raise RuntimeError(f"Não consegui abrir o link da imagem: {e}")
+
+    # 2) Cria o container do post.
     r = requests.post(
         f"{base}/media",
         data={"image_url": url_imagem, "caption": legenda, "access_token": token},
         timeout=30,
     )
-    r.raise_for_status()
+    checar_meta(r, "criar mídia")
     creation_id = r.json()["id"]
 
     # aguarda o container ficar pronto
@@ -404,7 +433,7 @@ def publicar_instagram(url_imagem, legenda):
         data={"creation_id": creation_id, "access_token": token},
         timeout=30,
     )
-    r.raise_for_status()
+    checar_meta(r, "publicar")
     return r.json()["id"]
 
 
@@ -441,4 +470,5 @@ if __name__ == "__main__":
         main()
     except Exception as e:
         avisar(f"❌ Erro no agente de Instagram: {e}")
+        raise
         raise
