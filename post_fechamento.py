@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""
+Post automático de fechamento do mercado (B3 + dólar + crypto) no Instagram.
+
+Instalação:
+    pip install requests pillow boto3 anthropic
+
+Variáveis de ambiente (.env ou GitHub Secrets):
+    BRAPI_TOKEN          token da brapi.dev
+    ANTHROPIC_API_KEY    chave da API Claude
+    IG_USER_ID           ID da conta Instagram Business
+    IG_ACCESS_TOKEN      token de longa duração da Graph API
+    R2_ENDPOINT          ex.: https://<account>.r2.cloudflarestorage.com
+    R2_ACCESS_KEY, R2_SECRET_KEY, R2_BUCKET
+    R2_PUBLIC_BASE       ex.: https://pub-xxxx.r2.dev  (URL pública do bucket)
+    TELEGRAM_TOKEN, TELEGRAM_CHAT_ID   (opcional, avisos)
+
+Agendamento: cron em dias úteis às 18h30 (horário de Brasília), ex.:
+    30 18 * * 1-5  cd /caminho && python post_fechamento.py
+"""
+import json
+import os
+import sys
+import time
+from datetime import datetime, date
+from zoneinfo import ZoneInfo
+
+import requests
+from PIL import Image, ImageDraw, ImageFont
+
+TZ = ZoneInfo("America/Sao_Paulo")
+HOJE = datetime.now(TZ).date()
+LOG_FILE = "posts_log.json"
+TICKERS = ["PETR4", "VALE3", "ITUB4", "BBDC4", "WEGE3"]
+MAX_VARIACAO_SANIDADE = 15.0  # % acima disso = não posta, avisa para revisão
+
+DISCLAIMER = "Conteúdo informativo. Não é recomendação de investimento."
+
+
+# ---------- utilidades ----------
+def env(nome, obrigatoria=True):
+    v = os.environ.get(nome)
+    if obrigatoria and not v:
+        sys.exit(f"Variável de ambiente ausente: {nome}")
+    return v
+
+
+def avisar(msg):
+    token, chat = env("TELEGRAM_TOKEN", False), env("TELEGRAM_CHAT_ID", False)
+    print(msg)
+    if token and chat:
+        try:
+            requests.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                data={"chat_id": chat, "text": msg},
+                timeout=15,
+            )
+        except requests.RequestException:
+            pass
+
+
+def ja_postou_hoje():
+    if not os.path.exists(LOG_FILE):
+        return False
+    with open(LOG_FILE) as f:
+        return any(p["data"] == HOJE.isoformat() for p in json.load(f))
+
+
+def registrar(post_id, legenda):
+    log = []
+    if os.path.exists(LOG_FILE):
+        with open(LOG_FILE) as f:
+            log = json.load(f)
+    log.append({"data": HOJE.isoformat(), "post_id": post_id, "legenda": legenda})
+    with open(LOG_FILE, "w") as f:
+        json.dump(log, f, ensure_ascii=False, indent=2)
+
+
+# ---------- dados ----------
+def brapi(simbolo):
+    r = requests.get(
+        f"https://brapi.dev/api/quote/{simbolo}",
+        params={"token": env("BRAPI_TOKEN")},
+        timeout=20,
+    )
+    r.raise_for_status()
+    return r.json()["results"][0]
+
+
+def bcb(serie):
+    r = requests.get(
+        f"https://api.bcb.gov.br/dados/serie/bcdata.sgs.{serie}/dados/ultimos/1",
+        params={"formato": "json"},
+        timeout=20,
+    )
+    r.raise_for_status()
+    return float(r.json()[0]["valor"])
+
+
+def coletar_dados():
+    ibov = brapi("^BVSP")
+
+    # Mercado fechado (feriado)? A data do último pregão precisa ser hoje.
+    data_pregao = datetime.fromisoformat(
+        ibov["regularMarketTime"].replace("Z", "+00:00")
+    ).astimezone(TZ).date()
+    if data_pregao != HOJE:
+        return None
+
+    acoes = []
+    for t in TICKERS:
+        q = brapi(t)
+        acoes.append(
+            {
+                "ticker": t,
+                "preco": q["regularMarketPrice"],
+                "var": q["regularMarketChangePercent"],
+            }
+        )
+
+    cg = requests.get(
+        "https://api.coingecko.com/api/v3/simple/price",
+        params={
+            "ids": "bitcoin,ethereum",
+            "vs_currencies": "brl",
+            "include_24hr_change": "true",
+        },
+        timeout=20,
+    ).json()
+
+    return {
+        "ibov": {"pontos": ibov["regularMarketPrice"], "var": ibov["regularMarketChangePercent"]},
+        "dolar": bcb(1),
+        "selic": bcb(432),
+        "acoes": acoes,
+        "btc": {"brl": cg["bitcoin"]["brl"], "var": cg["bitcoin"]["brl_24h_change"]},
+        "eth": {"brl": cg["ethereum"]["brl"], "var": cg["ethereum"]["brl_24h_change"]},
+    }
+
+
+def validar(d):
+    variacoes = [d["ibov"]["var"], d["btc"]["var"], d["eth"]["var"]] + [a["var"] for a in d["acoes"]]
+    if any(abs(v) > MAX_VARIACAO_SANIDADE for v in variacoes):
+        return False
+    return d["ibov"]["pontos"] > 0 and d["dolar"] > 0
+
+
+# ---------- imagem ----------
+def fonte(tam, negrito=False):
+    caminhos = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if negrito else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/Library/Fonts/Arial Bold.ttf" if negrito else "/Library/Fonts/Arial.ttf",
+        "C:/Windows/Fonts/arialbd.ttf" if negrito else "C:/Windows/Fonts/arial.ttf",
+    ]
+    for c in caminhos:
+        if os.path.exists(c):
+            return ImageFont.truetype(c, tam)
+    return ImageFont.load_default()
+
+
+def fmt_brl(v):
+    return f"R$ {v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def fmt_pct(v):
+    return f"{'+' if v >= 0 else ''}{v:.2f}%".replace(".", ",")
+
+
+def cor(v):
+    return (46, 204, 113) if v >= 0 else (231, 76, 60)
+
+
+def gerar_imagem(d, caminho="post.jpg"):
+    W, H = 1080, 1350  # 4:5
+    img = Image.new("RGB", (W, H), (13, 17, 23))
+    dr = ImageDraw.Draw(img)
+
+    dr.text((70, 70), "FECHAMENTO DO MERCADO", font=fonte(54, True), fill=(255, 255, 255))
+    dr.text((70, 140), HOJE.strftime("%d/%m/%Y"), font=fonte(34), fill=(150, 160, 170))
+
+    # Ibovespa
+    y = 230
+    dr.text((70, y), "Ibovespa", font=fonte(36), fill=(150, 160, 170))
+    dr.text((70, y + 50), f"{d['ibov']['pontos']:,.0f} pts".replace(",", "."), font=fonte(78, True), fill=(255, 255, 255))
+    dr.text((70, y + 150), fmt_pct(d["ibov"]["var"]), font=fonte(52, True), fill=cor(d["ibov"]["var"]))
+
+    # Dólar / Selic
+    y = 520
+    dr.text((70, y), "Dólar", font=fonte(32), fill=(150, 160, 170))
+    dr.text((70, y + 42), fmt_brl(d["dolar"]), font=fonte(46, True), fill=(255, 255, 255))
+    dr.text((560, y), "Selic meta", font=fonte(32), fill=(150, 160, 170))
+    dr.text((560, y + 42), f"{d['selic']:.2f}% a.a.".replace(".", ","), font=fonte(46, True), fill=(255, 255, 255))
+
+    # Ações
+    y = 680
+    dr.text((70, y), "Blue chips", font=fonte(32), fill=(150, 160, 170))
+    for i, a in enumerate(d["acoes"]):
+        yy = y + 55 + i * 62
+        dr.text((70, yy), a["ticker"], font=fonte(36, True), fill=(255, 255, 255))
+        dr.text((400, yy), fmt_brl(a["preco"]), font=fonte(36), fill=(255, 255, 255))
+        dr.text((800, yy), fmt_pct(a["var"]), font=fonte(36, True), fill=cor(a["var"]))
+
+    # Crypto
+    y = 1080
+    dr.text((70, y), "Crypto (24h)", font=fonte(32), fill=(150, 160, 170))
+    for i, (nome, c) in enumerate([("BTC", d["btc"]), ("ETH", d["eth"])]):
+        yy = y + 55 + i * 62
+        dr.text((70, yy), nome, font=fonte(36, True), fill=(255, 255, 255))
+        dr.text((400, yy), fmt_brl(c["brl"]), font=fonte(36), fill=(255, 255, 255))
+        dr.text((800, yy), fmt_pct(c["var"]), font=fonte(36, True), fill=cor(c["var"]))
+
+    dr.text((70, 1285), DISCLAIMER, font=fonte(24), fill=(110, 120, 130))
+    img.save(caminho, "JPEG", quality=92)  # a Graph API exige JPEG
+    return caminho
+
+
+# ---------- legenda (Claude) ----------
+def gerar_legenda(d):
+    import anthropic
+
+    client = anthropic.Anthropic()
+    prompt = f"""Escreva a legenda de um post de Instagram com o fechamento do mercado de hoje
+({HOJE.strftime('%d/%m/%Y')}) para investidores brasileiros.
+
+REGRAS OBRIGATÓRIAS:
+- Use SOMENTE os números dos dados abaixo. Não invente nenhum número, notícia ou motivo para as variações.
+- Não dê recomendação de compra, venda ou preço-alvo. Apenas descreva o que aconteceu.
+- Tom claro e direto, 3 a 5 linhas curtas, no máximo 2 emojis.
+- Termine com a linha: "{DISCLAIMER}"
+- Depois, uma linha com 5 hashtags (#bolsadevalores #ibovespa #investimentos #bitcoin #financaspessoais).
+
+DADOS (JSON):
+{json.dumps(d, ensure_ascii=False)}
+"""
+    resp = client.messages.create(
+        model="claude-sonnet-5-5",
+        max_tokens=600,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    legenda = resp.content[0].text.strip()
+    if DISCLAIMER not in legenda:  # trava: garante o aviso sempre
+        legenda += f"\n\n{DISCLAIMER}"
+    return legenda
+
+
+# ---------- upload (Cloudflare R2) ----------
+def subir_imagem(caminho):
+    import boto3
+
+    s3 = boto3.client(
+        "s3",
+        endpoint_url=env("R2_ENDPOINT"),
+        aws_access_key_id=env("R2_ACCESS_KEY"),
+        aws_secret_access_key=env("R2_SECRET_KEY"),
+        region_name="auto",
+    )
+    chave = f"fechamento/{HOJE.isoformat()}.jpg"
+    s3.upload_file(caminho, env("R2_BUCKET"), chave, ExtraArgs={"ContentType": "image/jpeg"})
+    return f"{env('R2_PUBLIC_BASE').rstrip('/')}/{chave}"
+
+
+# ---------- Instagram Graph API ----------
+def publicar_instagram(url_imagem, legenda):
+    base = f"https://graph.facebook.com/v21.0/{env('IG_USER_ID')}"
+    token = env("IG_ACCESS_TOKEN")
+
+    r = requests.post(
+        f"{base}/media",
+        data={"image_url": url_imagem, "caption": legenda, "access_token": token},
+        timeout=30,
+    )
+    r.raise_for_status()
+    creation_id = r.json()["id"]
+
+    # aguarda o container ficar pronto
+    for _ in range(10):
+        s = requests.get(
+            f"https://graph.facebook.com/v21.0/{creation_id}",
+            params={"fields": "status_code", "access_token": token},
+            timeout=20,
+        ).json()
+        if s.get("status_code") == "FINISHED":
+            break
+        time.sleep(3)
+
+    r = requests.post(
+        f"{base}/media_publish",
+        data={"creation_id": creation_id, "access_token": token},
+        timeout=30,
+    )
+    r.raise_for_status()
+    return r.json()["id"]
+
+
+# ---------- principal ----------
+def main():
+    if HOJE.weekday() >= 5:
+        return print("Fim de semana: sem post de fechamento.")
+    if ja_postou_hoje():
+        return print("Já postou hoje.")
+
+    dados = coletar_dados()
+    if dados is None:
+        return print("Mercado não abriu hoje (feriado?): sem post.")
+    if not validar(dados):
+        return avisar("⚠️ Dados fora do esperado, post NÃO publicado. Revisar manualmente.")
+
+    legenda = gerar_legenda(dados)
+    url = subir_imagem(gerar_imagem(dados))
+    post_id = publicar_instagram(url, legenda)
+    registrar(post_id, legenda)
+    avisar(f"✅ Post publicado ({HOJE.isoformat()}), id {post_id}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        avisar(f"❌ Erro no agente de Instagram: {e}")
+        raise
