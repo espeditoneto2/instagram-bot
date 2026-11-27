@@ -85,40 +85,76 @@ def brapi(simbolo):
     return dados["results"][0]
 
 
-def get_json(url, params=None, tentativas=4):
+def get_json(url, params=None, tentativas=3, headers=None):
     """GET com novas tentativas: as APIs públicas às vezes falham de forma passageira."""
     ultimo_erro = None
+    cab = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+    if headers:
+        cab.update(headers)
     for i in range(tentativas):
         try:
-            r = requests.get(
-                url,
-                params=params,
-                headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
-                timeout=20,
-            )
+            r = requests.get(url, params=params, headers=cab, timeout=20)
             r.raise_for_status()
             return r.json()
         except Exception as e:  # noqa: BLE001
             ultimo_erro = e
-            time.sleep(3 * (i + 1))
+            if i < tentativas - 1:
+                time.sleep(3 * (i + 1))
     raise RuntimeError(f"Falha ao consultar {url}: {ultimo_erro}")
 
 
-def bcb(serie):
+def bcb(serie, tentativas=2):
     dados = get_json(
         f"https://api.bcb.gov.br/dados/serie/bcdata.sgs.{serie}/dados/ultimos/1",
         {"formato": "json"},
+        tentativas=tentativas,
     )
     return float(dados[0]["valor"])
 
 
 def dolar():
-    try:
+    """Dólar em reais. Tenta várias fontes, na ordem, até uma responder."""
+    token = env("BRAPI_TOKEN")
+
+    def via_brapi():
+        d = get_json(
+            "https://brapi.dev/api/v2/currency",
+            {"currency": "USD-BRL", "token": token},
+            tentativas=2,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        return float(d["currency"][0]["bidPrice"])
+
+    def via_bcb():
         return bcb(1)
-    except Exception:  # noqa: BLE001
-        # Plano B: AwesomeAPI (gratuita)
-        dados = get_json("https://economia.awesomeapi.com.br/last/USD-BRL")
-        return float(dados["USDBRL"]["bid"])
+
+    def via_frankfurter():
+        d = get_json(
+            "https://api.frankfurter.dev/v1/latest",
+            {"base": "USD", "symbols": "BRL"},
+            tentativas=2,
+        )
+        return float(d["rates"]["BRL"])
+
+    def via_awesomeapi():
+        d = get_json("https://economia.awesomeapi.com.br/last/USD-BRL", tentativas=2)
+        return float(d["USDBRL"]["bid"])
+
+    erros = []
+    for nome, fonte_dolar in (
+        ("brapi", via_brapi),
+        ("bcb", via_bcb),
+        ("frankfurter", via_frankfurter),
+        ("awesomeapi", via_awesomeapi),
+    ):
+        try:
+            valor = fonte_dolar()
+            if valor > 0:
+                print(f"Dólar obtido via {nome}")
+                return valor
+        except Exception as e:  # noqa: BLE001
+            erros.append(f"{nome}: {str(e)[:80]}")
+    raise RuntimeError("Nenhuma fonte de dólar respondeu: " + " | ".join(erros))
 
 
 def selic():
