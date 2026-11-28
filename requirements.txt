@@ -1,4 +1,0 @@
-requests
-pillow
-boto3
-anthropic
